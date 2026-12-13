@@ -20,6 +20,7 @@ import {
 } from "@/features/collab/room-files"
 import { endTrashedRooms, rooms } from "@/features/collab/room-registry"
 import {
+  editTeamRoom,
   MAX_ROOM_ELEMENTS,
   MAX_ROOM_SCENE_BYTES,
   roomElements,
@@ -42,12 +43,13 @@ import { updateDrawingFields } from "@/features/drawings/update"
 import { insertFolder } from "@/features/folders/create"
 import { listFolders } from "@/features/folders/list"
 import { folderPaths } from "@/features/folders/subtree"
+import { layoutScreens } from "@/features/frames/direct-layout"
 import {
   checkFlow,
   frameContentSchema,
   frameIdSchema,
 } from "@/features/frames/model"
-import { listFrameRows } from "@/features/frames/storage"
+import { listFrameRows, saveFrameRow } from "@/features/frames/storage"
 import { listUpdates } from "@/features/list-updates/hub"
 import {
   COMMENTS_CHANGED,
@@ -84,6 +86,7 @@ import {
 import { summarizeScene } from "./summary"
 
 export type Member = {
+  grantId?: string
   id: string
   name: string
   email: string
@@ -110,6 +113,10 @@ const json = (value: unknown) => text(JSON.stringify(value))
 
 /** One per request: the server knows its member and the instance's origin. */
 export function createMcpServer(db: Db, member: Member, origin: string) {
+  const directDrawing =
+    member.grantId && member.grantId === process.env.MCP_HTML_GRANT_ID
+      ? process.env.MCP_HTML_DRAWING_ID
+      : undefined
   const server = new McpServer(
     {
       name: "excaliself",
@@ -142,7 +149,7 @@ export function createMcpServer(db: Db, member: Member, origin: string) {
 
 To change what is in an existing drawing, read it with read_drawing, then propose the change with edit_drawing. Nothing changes until the member clicks Apply on the drawing in Excaliself. Give them the drawing's link, and never say a change is done until a tool reports "applied".
 
-Comments you write show as written by this member via ${member.client}, and appear at once.`,
+Comments you write show as written by this member via ${member.client}, and appear at once.${directDrawing ? ` Exception: write_html_frame and layout_html_frames commit immediately only on Team drawing ${directDrawing}. Use only when the member requests a direct change.` : ""}`,
     },
   )
   const drawingUrl = (id: string) => `${origin}/draw/${id}`
@@ -690,6 +697,91 @@ Up to ${MAX_ROOM_ELEMENTS.toLocaleString("en")} elements and ${MAX_ROOM_SCENE_BY
 
   const drawingId = z.string().min(1)
   const frameId = frameIdSchema
+  if (directDrawing) {
+    async function requireTeam(id: string) {
+      if (id !== directDrawing || (await findDrawing(id)).space !== "team")
+        throw new Error("Direct HTML editing is not enabled for this drawing")
+    }
+    server.registerTool(
+      "write_html_frame",
+      {
+        title: "Save HTML source immediately",
+        description:
+          "Direct write, no Apply. Use a fresh UUID and base 0 to create, or the latest revision to edit. Then use layout_html_frames to place or refresh anchors. Never send credentials.",
+        inputSchema: z
+          .object({
+            drawingId,
+            frameId,
+            base: z.number().int().min(0).max(255),
+            content: frameContentSchema,
+          })
+          .strict(),
+        annotations: {
+          readOnlyHint: false,
+          destructiveHint: true,
+          openWorldHint: false,
+        },
+      },
+      async (input) => {
+        await requireTeam(input.drawingId)
+        const { id, revision } = await saveFrameRow(db, member.id, input)
+        return json({ id, revision })
+      },
+    )
+    const placement = z
+      .object({
+        frameId,
+        x: coordinate,
+        y: coordinate,
+        width: z.number().min(120).max(4096),
+        note: z.string().trim().min(1).max(300).optional(),
+      })
+      .strict()
+    const link = z
+      .object({ from: frameId, to: frameId })
+      .strict()
+      .refine((edge) => edge.from !== edge.to)
+    server.registerTool(
+      "layout_html_frames",
+      {
+        title: "Place HTML screens immediately",
+        description:
+          "Direct Team canvas change, no Apply. List frames first. Supply unique screen UUIDs with x, y, width and optional note, plus directed arrows between those screens. Does not change button actions.",
+        inputSchema: z
+          .object({
+            drawingId,
+            placements: z.array(placement).min(1).max(128),
+            links: z.array(link).max(512),
+          })
+          .strict(),
+        annotations: {
+          readOnlyHint: false,
+          destructiveHint: true,
+          openWorldHint: false,
+        },
+      },
+      async ({ drawingId, placements, links }) => {
+        await requireTeam(drawingId)
+        const ids = new Set(placements.map((p) => p.frameId))
+        if (
+          ids.size !== placements.length ||
+          links.some((l) => !ids.has(l.from) || !ids.has(l.to)) ||
+          new Set(links.map((l) => `${l.from}:${l.to}`)).size !== links.length
+        )
+          throw new Error(
+            "Use unique placements and unique links between those placements",
+          )
+        const frames = (await listFrameRows(db, member.id, drawingId)).filter(
+          (f) => ids.has(f.id),
+        )
+        if (frames.length !== ids.size) throw new Error("Screen not found")
+        await editTeamRoom(rooms, drawingId, (elements) =>
+          layoutScreens(elements, frames, placements, links),
+        )
+        return json({ placements: placements.length, links: links.length })
+      },
+    )
+  }
   server.registerTool(
     "list_html_frames",
     {

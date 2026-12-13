@@ -81,10 +81,12 @@ export type Room = {
   bytes: number
   /** Cached for the live badge and the reserved seat; null until loaded. */
   access: AccessRow | null
+  editors: number
+  ending: number
   dirty: boolean
   flushTimer: ReturnType<typeof setTimeout> | null
   /** The write in flight; overlapping flushes chain onto it. */
-  flushing: Promise<void>
+  flushing: Promise<boolean> | null
 }
 
 /** One Room per drawing, in-memory per process. */
@@ -125,9 +127,11 @@ function ensureRoom(registry: RoomRegistry, roomId: string): Room {
     elements: [],
     bytes: 0,
     access: null,
+    editors: 0,
+    ending: 0,
     dirty: false,
     flushTimer: null,
-    flushing: Promise.resolve(),
+    flushing: null,
   }
   registry.rooms.set(roomId, room)
 
@@ -170,7 +174,14 @@ function disarmFlush(room: Room) {
 
 /** Drops an empty, written Room. Also runs after writes: a leave can race one. */
 function reapIfIdle(registry: RoomRegistry, room: Room) {
-  if (room.seats.size > 0 || room.dirty) return
+  if (
+    room.seats.size > 0 ||
+    room.editors ||
+    room.ending ||
+    room.dirty ||
+    room.flushing
+  )
+    return
   if (registry.rooms.get(room.id) !== room) return
   disarmFlush(room)
   registry.rooms.delete(room.id)
@@ -201,29 +212,35 @@ function errorCode(error: unknown): string {
  * Writes now if dirty; resolves once landed. Chained on `flushing`, so two
  * read-modify-writes never race and the older one can't land last.
  */
-function flushRoom(registry: RoomRegistry, room: Room): Promise<void> {
+function flushRoom(registry: RoomRegistry, room: Room): Promise<boolean> {
   disarmFlush(room)
-  if (!room.dirty) return room.flushing
+  if (!room.dirty) return room.flushing ?? Promise.resolve(true)
 
   room.dirty = false
-  room.flushing = room.flushing.then(() =>
-    // Read inside the chain, so merges during an earlier write ride along.
-    registry.saveScene(room.id, room.elements).then(
-      () => {
-        reapIfIdle(registry, room)
-      },
-      (error) => {
-        // Still in memory: retry on the throttle. An empty Room stays until it lands.
+  const write: Promise<boolean> = (room.flushing ?? Promise.resolve(true)).then(
+    async () => {
+      try {
+        // Read inside the chain, so merges during an earlier write ride along.
+        await registry.saveScene(room.id, room.elements)
+        return true
+      } catch (error) {
         console.error(
           `[collab] could not flush room ${room.id}`,
           errorCode(error),
         )
-        room.dirty = true
-        armFlush(registry, room)
-      },
-    ),
+        // A queued write already carries these changes. Otherwise retry on the throttle.
+        if (room.flushing === write) markDirty(registry, room)
+        return false
+      } finally {
+        if (room.flushing === write) {
+          room.flushing = null
+          reapIfIdle(registry, room)
+        }
+      }
+    },
   )
-  return room.flushing
+  room.flushing = write
+  return write
 }
 
 /**
@@ -247,9 +264,10 @@ export async function closeAllRooms(registry: RoomRegistry): Promise<void> {
  */
 export const MAX_SEAT_BUFFERED_BYTES = 8 * 1024 * 1024
 
-/** Fans out to every other seat, then hangs up on seats too far behind. */
-function publish(room: Room, peer: RoomPeer, message: ServerMessage) {
-  peer.publish(ROOM_TOPIC, message)
+/** Server edits have no sender to exclude. */
+function publish(room: Room, peer: RoomPeer | null, message: ServerMessage) {
+  if (peer) peer.publish(ROOM_TOPIC, message)
+  else for (const seat of room.seats.values()) seat.peer.send(message)
   const limit = room.bytes + MAX_SEAT_BUFFERED_BYTES
   for (const seat of room.seats.values())
     if (seat.peer.bufferedAmount > limit) closeToRejoin(seat.peer)
@@ -485,6 +503,13 @@ function bytesOf(element: SceneElement): number {
 const sceneBytes = (elements: SceneElement[]) =>
   elements.reduce((total, el) => total + bytesOf(el), 0)
 
+function exceedsSceneCap(room: Room, next: SceneElement[], bytes: number) {
+  const grows = next.length > room.elements.length || bytes > room.bytes
+  return (
+    grows && (next.length > MAX_ROOM_ELEMENTS || bytes > MAX_ROOM_SCENE_BYTES)
+  )
+}
+
 /**
  * Merges a delta; others get the winners, the sender only its corrections.
  * Stale tombstones go only to a sender who can open the drawing: others
@@ -515,12 +540,7 @@ function applySceneUpdate(
     changed = true
     bytes += bytesOf(el) - (before ? bytesOf(before) : 0)
   }
-  const grows = merged.length > previous.length || bytes > room.bytes
-  if (
-    grows &&
-    (merged.length > MAX_ROOM_ELEMENTS || bytes > MAX_ROOM_SCENE_BYTES)
-  )
-    return false
+  if (exceedsSceneCap(room, merged, bytes)) return false
   room.elements = merged
   room.bytes = bytes
 
@@ -553,6 +573,64 @@ function applySceneUpdate(
     peer.send({ type: "SCENE_UPDATE", payload: { elements: corrected } })
 
   return changed
+}
+
+function applyTeamReplacement(
+  registry: RoomRegistry,
+  room: Room,
+  next: SceneElement[],
+) {
+  const previous = new Map(room.elements.map((el) => [el.id, el]))
+  const ids = new Set(next.map((el) => el.id))
+  if (ids.size !== next.length || room.elements.some((el) => !ids.has(el.id)))
+    throw new Error("Expected a complete scene with unique IDs")
+  if (
+    next.length === room.elements.length &&
+    next.every((el, i) => el === room.elements[i])
+  )
+    return
+
+  const bytes = sceneBytes(next)
+  if (exceedsSceneCap(room, next, bytes))
+    throw new Error("Room scene limit exceeded")
+  const newest = room.elements.reduce((max, el) => Math.max(max, el.version), 0)
+  const now = registry.now()
+  const elements: SceneElement[] = []
+  for (const el of next) {
+    const before = previous.get(el.id)
+    if (el === before) continue
+    if (el.version > (before?.version ?? newest) + MAX_VERSION_JUMP)
+      throw new Error("Room version limit exceeded")
+    if (isSyncableElement(el, now)) elements.push(el)
+  }
+  room.bytes = bytes
+  room.elements = next
+  markDirty(registry, room)
+  if (elements.length)
+    publish(room, null, { type: "SCENE_UPDATE", payload: { elements } })
+}
+
+/** Trusted callers return the complete scene, replacing changed elements rather than mutating them. */
+export async function editTeamRoom(
+  registry: RoomRegistry,
+  roomId: string,
+  edit: (elements: readonly SceneElement[]) => SceneElement[],
+): Promise<void> {
+  if (registry.closing) throw new Error("Server closing")
+  const room = ensureRoom(registry, roomId)
+  if (room.ending) throw new Error("Room closing")
+  room.editors++
+  try {
+    await room.loaded
+    if (registry.rooms.get(roomId) !== room || room.access?.space !== "team")
+      throw new Error("Team drawing unavailable")
+    applyTeamReplacement(registry, room, edit(room.elements))
+    if (!(await flushRoom(registry, room)))
+      throw new Error("Could not save Team drawing")
+  } finally {
+    room.editors--
+    reapIfIdle(registry, room)
+  }
 }
 
 /** `evicted`: the seat is gone, so the transport must close to make it rejoin. */
@@ -759,19 +837,24 @@ async function endRoom(
   const room = registry.rooms.get(roomId)
   if (!room) return
 
-  // Queue behind edits still waiting on the load, so the flush carries them.
-  await room.loaded
+  room.ending++
+  try {
+    // Queue behind edits still waiting on the load, so the flush carries them.
+    await room.loaded
 
-  // Clear seats before the flush: that freezes the scene the write sees.
-  // Peers are captured first, so their close hooks find nothing to flush.
-  const seats = [...room.seats.values()]
-  room.seats.clear()
-  room.follows.clear()
+    // Clear seats before the flush: that freezes the scene the write sees.
+    // Peers are captured first, so their close hooks find nothing to flush.
+    const seats = [...room.seats.values()]
+    room.seats.clear()
+    room.follows.clear()
 
-  await flushRoom(registry, room)
-  reapIfIdle(registry, room)
+    await flushRoom(registry, room)
 
-  for (const seat of seats) hangUp(seat, room.access)
+    for (const seat of seats) hangUp(seat, room.access)
+  } finally {
+    room.ending--
+    reapIfIdle(registry, room)
+  }
 }
 
 /**

@@ -1,10 +1,22 @@
 ---
 title: "Excaliself MCP: connect Claude, ChatGPT, and other AI clients"
-description: Let Claude, ChatGPT, Claude Code, and other MCP clients find, read, create, import, change, export, comment on, and trash drawings, with every drawing change applied only by you.
+description: Connect an MCP client to search, create, export and edit drawings. By default, you review proposals before they change the canvas.
 ---
 
 Excaliself has an [MCP](https://modelcontextprotocol.io) server at `/api/mcp`.
 Your AI client brings the model, so the instance needs no LLM API key.
+
+## Optional direct HTML editing
+
+By default, assistants propose edits. A self-hoster can authorize **one OAuth grant on one Team drawing** to save HTML screens and change their layout without clicking Apply. This is standing permission, not a confirmation per call. Anyone controlling that connection can change those screens and their placement. Layout changes have no tab undo step. Back up the drawing and its screen revisions first.
+
+Set `MCP_HTML_GRANT_ID` to the verified connection's `oauth_grants.id` (not a token, client name or user ID), and `MCP_HTML_DRAWING_ID` to the Team drawing ID. Confirm the member and client before enabling it. Restart the app and refresh tool discovery. Static access tokens, other grants and Private drawings cannot use this exception. Remove either setting and restart to disable it, or revoke the grant in Settings. Reauthorizing creates a different grant.
+
+1. Read `list_html_frames`. Use `write_html_frame` with `drawingId`, `frameId`, `base` and complete `content`. Use a new UUID and base 0 to create, or read the current revision before editing. A stale base is rejected.
+2. Call `layout_html_frames` with `drawingId`, `placements` (each with `frameId`, `x`, `y`, `width` and optional `note`) and `links` (each with `from` and `to` screen IDs in that selection). This places or moves screens and adds arrows. Omitted screens and links are not deleted. Navigation uses screen actions, not arrows.
+3. Check `list_html_frames` again. The two calls commit separately. If layout fails, check the scene before retrying layout, not the source write. Reload the tab if a source change is not visible.
+
+## Connect a client
 
 In Excaliself, open **Settings**, then **AI assistants**. Each assistant has a
 row: click **Connect** and follow the steps. Most clients sign in with OAuth:

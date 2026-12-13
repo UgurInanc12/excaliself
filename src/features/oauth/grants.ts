@@ -297,7 +297,7 @@ export async function memberForOAuthToken(db: Db, token: string) {
       .set({ lastUsedAt: now })
       .where(eq(oauthGrants.id, row.grantId))
   }
-  return row.member
+  return { ...row.member, grantId: row.grantId }
 }
 
 /** A member's connected apps: grants whose code was traded for tokens. */
