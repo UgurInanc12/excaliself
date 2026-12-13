@@ -15,6 +15,7 @@ import {
   fontFilesFor,
   HELVETICA,
   verticalOffset,
+  withGlyphsOnly,
 } from "./fonts"
 import { laserOutline } from "./laser"
 import {
@@ -513,7 +514,9 @@ function renderElement(scene: Scene, element: Element): string {
             direction,
             "dominant-baseline": "alphabetic",
           },
-          escapeXml(line),
+          escapeXml(
+            scene.options.target === "png" ? withGlyphsOnly(line) : line,
+          ),
         ),
       )
       node = clipped(tag("g", { ...opacityAttrs, transform }, texts.join("")))
@@ -733,7 +736,14 @@ export async function renderSvg(
     textsByFamily.set(fontFamily, (textsByFamily.get(fontFamily) ?? "") + text)
   for (const element of forRender) {
     const text = IFRAME_TYPES.has(element.type) ? embedLabel(element) : element
-    if (text.type === "text") addText(text.fontFamily, text.originalText)
+    if (text.type === "text")
+      addText(
+        text.fontFamily,
+        // A PNG needs fonts for the text it draws.
+        options.target === "png"
+          ? withGlyphsOnly(text.text)
+          : text.originalText,
+      )
     // A sticky note's date is in Helvetica, which a PNG has a font file for.
     else if (text.type === "stickynote")
       addText(HELVETICA, stickyNoteFooter(text)?.text ?? "")

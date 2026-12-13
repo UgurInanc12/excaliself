@@ -35,6 +35,19 @@ test("renders a PNG at the scaled size", async () => {
   expect(image).toMatchObject({ width: 280, height: 90 })
 })
 
+test("draws CJK text after an arrow or an emoji", async () => {
+  const render = async (text: string) =>
+    (
+      await exportImage([{ ...label, text }], new Map(), {
+        ...options,
+        format: "png",
+      })
+    )?.data
+  // Were the last CJK character left blank, both images would be the same.
+  for (const text of ["→ 漢字", "👩‍💻 漢字", "漢😀字"])
+    expect(await render(text)).not.toEqual(await render(text.slice(0, -1)))
+})
+
 test("refuses a PNG over 4096 × 4096 pixels", async () => {
   await expect(
     exportImage([{ ...label, width: 3000, height: 3000 }], new Map(), {

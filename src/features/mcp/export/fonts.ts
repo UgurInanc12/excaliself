@@ -177,12 +177,51 @@ const FILES_BY_FAMILY = new Map(
 const covers = (ranges: (readonly [number, number])[], codePoint: number) =>
   ranges.some(([start, end]) => codePoint >= start && codePoint <= end)
 
+const hasGlyph = (family: string, codePoint: number) =>
+  FILES_BY_FAMILY.get(family)?.some(({ ranges }) => covers(ranges, codePoint))
+
+/**
+ * Every font file, fewest characters first. resvg draws a whole text in a
+ * fallback font that has all of its characters, so the smallest file that
+ * has a missing one keeps the rest in the text's own font.
+ */
+const FALLBACK_FILES = [...FILES_BY_FAMILY]
+  .flatMap(([family, files]) =>
+    files.map(({ file, ranges }) => ({
+      family,
+      file,
+      ranges,
+      size: ranges.reduce((sum, [start, end]) => sum + end - start + 1, 0),
+    })),
+  )
+  .sort((a, b) => a.size - b.size)
+
+const fallbackFor = (codePoint: number) =>
+  FALLBACK_FILES.find(({ ranges }) => covers(ranges, codePoint))
+
+/**
+ * A text for the rasterizer, each character no font file has made a space,
+ * or left out if invisible (a joiner): resvg stops looking for missing
+ * glyphs at the first one it can't find, which blanks every later one.
+ */
+export const withGlyphsOnly = (text: string) =>
+  text.replace(/[^\r\n]/gu, (char) =>
+    fallbackFor(codePointOf(char))
+      ? char
+      : /\p{Default_Ignorable_Code_Point}/u.test(char)
+        ? ""
+        : " ",
+  )
+
 /**
  * The font files texts need: per family, each file that has a glyph for at
  * least one of its characters, with those characters. A family's files come
  * most-used first, since a rasterizer takes the first file of a family name;
  * the CJK fallback comes before the families, as Excalidraw orders it. An
- * SVG leaves Helvetica and emoji to the viewer's system fonts.
+ * SVG leaves Helvetica, emoji and other missing characters to the viewer's
+ * system fonts. A PNG takes each character its family lacks from
+ * {@link fallbackFor}, whose files come first, as resvg takes a missing
+ * glyph from the first file that has it.
  */
 export function fontFilesFor(
   textsByFamily: Map<number, string>,
@@ -195,17 +234,30 @@ export function fontFilesFor(
     wanted.set(family, set)
   }
   const cjk = new Set<number>()
+  const fallbacks = new Map<(typeof FALLBACK_FILES)[number], Set<number>>()
   for (const [fontFamily, text] of textsByFamily) {
     const family = familyOf(fontFamily, target)
     if (!family) continue
     const chars = [...text]
     add(family.name, chars.map(codePointOf))
-    if (!family.handDrawn) continue
-    for (const char of chars) if (CJK.test(char)) cjk.add(codePointOf(char))
+    for (const char of chars) {
+      const codePoint = codePointOf(char)
+      if (target === "svg") {
+        if (family.handDrawn && CJK.test(char)) cjk.add(codePoint)
+        continue
+      }
+      if (hasGlyph(family.name, codePoint)) continue
+      const fallback = fallbackFor(codePoint)
+      if (fallback)
+        fallbacks.set(
+          fallback,
+          (fallbacks.get(fallback) ?? new Set()).add(codePoint),
+        )
+    }
   }
   const families = [...wanted]
   if (cjk.size) families.unshift([CJK_FALLBACK, cjk])
-  return families.flatMap(([family, codePoints]) => {
+  const ownFiles = families.flatMap(([family, codePoints]) => {
     const files = (FILES_BY_FAMILY.get(family) ?? [])
       .map(({ file, ranges }) => ({
         family,
@@ -223,6 +275,14 @@ export function fontFilesFor(
       return own.length ? [{ ...entry, codePoints: own }] : []
     })
   })
+  const fallbackFiles = new Set([...fallbacks.keys()].map(({ file }) => file))
+  return [
+    ...FALLBACK_FILES.flatMap((fallback) => {
+      const codePoints = fallbacks.get(fallback)
+      return codePoints ? [{ ...fallback, codePoints: [...codePoints] }] : []
+    }),
+    ...ownFiles.filter(({ file }) => !fallbackFiles.has(file)),
+  ]
 }
 
 /**
