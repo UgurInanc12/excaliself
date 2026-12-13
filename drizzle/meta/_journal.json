@@ -141,6 +141,13 @@
       "when": 1795974291571,
       "tag": "0019_share_permission",
       "breakpoints": true
+    },
+    {
+      "idx": 20,
+      "version": "7",
+      "when": 1797192536334,
+      "tag": "0020_frame_revisions",
+      "breakpoints": true
     }
   ]
 }

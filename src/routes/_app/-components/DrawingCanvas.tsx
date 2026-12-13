@@ -7,6 +7,7 @@ import type {
 } from "@excalidraw/excalidraw/types"
 import { onlineManager, useQuery, useQueryClient } from "@tanstack/react-query"
 import {
+  CodeXml,
   MessageSquareIcon,
   PanelLeftIcon,
   Share2Icon,
@@ -56,6 +57,7 @@ import {
   useSaveScenePayload,
 } from "@/features/drawings/scene"
 import { useDrawingViewport } from "@/features/drawings/use-drawing-viewport"
+import { Workspace } from "@/features/frames/Workspace"
 import { useTeamLibrary } from "@/features/library/use-team-library"
 import { supportsDeviceDrawings } from "@/features/offline/store"
 import { forgetDeviceDrawingWhenFree } from "@/features/offline/sync"
@@ -114,6 +116,7 @@ export function DrawingCanvas({
 }: Props) {
   const { toggleSidebar } = useSidebar()
   const canvasTheme = useCanvasTheme()
+  const [studioOpen, setStudioOpen] = useState(false)
 
   const { drawing, initialData, isDataCorrupt } = useDrawingScene(drawingId)
   const { getInitialData, initialState, observeViewport } = useDrawingViewport(
@@ -519,6 +522,16 @@ export function DrawingCanvas({
                 isMobile ? null : (
                   <>
                     <PresenceAvatars room={room} className={PRESENCE_CLASS} />
+                    <Button
+                      variant="outline"
+                      size="icon"
+                      title={m.frame_open_studio()}
+                      aria-label={m.frame_open_studio()}
+                      onClick={() => setStudioOpen(true)}
+                      disabled={!online || onDevice || !excalidrawAPI}
+                    >
+                      <CodeXml className="size-4" />
+                    </Button>
                     <CommentsButton
                       drawingId={drawingId}
                       active={commentsOpen}
@@ -555,6 +568,14 @@ export function DrawingCanvas({
             className={PRESENCE_MENU_ROW_CLASS}
           />
           <MenuParticipants room={room} className={PRESENCE_MENU_ROW_CLASS} />
+          {!readOnly && online && !onDevice && excalidrawAPI && (
+            <MainMenu.Item
+              icon={<CodeXml className="size-4" />}
+              onSelect={() => setStudioOpen(true)}
+            >
+              {m.frame_open_studio()}
+            </MainMenu.Item>
+          )}
           <MainMenu.Item
             icon={<PanelLeftIcon className="h-4 w-4" />}
             onSelect={toggleSidebar}
@@ -624,6 +645,16 @@ export function DrawingCanvas({
           </FooterRightPortal>
         )}
       </Excalidraw>
+      {excalidrawAPI && !readOnly && !autoSavePaused && (
+        <Workspace
+          key={drawingId}
+          api={excalidrawAPI}
+          drawingId={drawingId}
+          open={studioOpen}
+          online={online && !onDevice}
+          setOpen={setStudioOpen}
+        />
+      )}
       {/* Trashed: the banner's palette section stands in. */}
       {!readOnly && (
         <DrawingPaletteContext

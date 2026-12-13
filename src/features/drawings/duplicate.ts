@@ -3,7 +3,7 @@
 import { randomUUID } from "node:crypto"
 import { and, eq, isNull, sql } from "drizzle-orm"
 import type { Db } from "@/db"
-import { drawingFiles, drawings } from "@/db/schema"
+import { drawingFiles, drawings, frameRevisions } from "@/db/schema"
 import { assertFolderTarget } from "@/features/folders/ownership"
 import { lockFolderTree } from "@/features/folders/tree-lock"
 import { accessibleTo } from "@/features/spaces/access"
@@ -18,7 +18,7 @@ export function copyName(name: string): string {
 }
 
 /**
- * Copies a drawing and its images next to it: same folder, same space. The
+ * Copies a drawing, images and frame history into the same folder and space. The
  * copy is the caller's own, new and unstarred, with no share link.
  * `liveElements`: the scene of the drawing's open Room, newer than the stored one.
  */
@@ -46,6 +46,7 @@ export async function copyDrawing(
           isNull(drawings.deletedAt),
         ),
       )
+      .for("share")
     if (!source) throw new Error("Drawing not found")
     if (source.folderId) await assertFolderTarget(tx, userId, source.folderId)
 
@@ -80,6 +81,19 @@ export async function copyDrawing(
         })
         .from(drawingFiles)
         .where(eq(drawingFiles.drawingId, id)),
+    )
+    await tx.insert(frameRevisions).select(
+      tx
+        .select({
+          drawingId: sql<string>`${copyId}`.as("drawingId"),
+          frameId: frameRevisions.frameId,
+          revision: frameRevisions.revision,
+          content: frameRevisions.content,
+          createdBy: frameRevisions.createdBy,
+          createdAt: frameRevisions.createdAt,
+        })
+        .from(frameRevisions)
+        .where(eq(frameRevisions.drawingId, id)),
     )
     return { id: copyId, name }
   })

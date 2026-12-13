@@ -43,6 +43,8 @@ import {
 import { drawingEditQueryOptions } from "@/features/drawing-edits/queries"
 import { decideDrawingEdit } from "@/features/drawing-edits/server"
 import type { Decision } from "@/features/drawing-edits/store"
+import { Preview } from "@/features/frames/Preview"
+import { attachNote, placeScreens } from "@/features/frames/placement"
 import { m } from "@/paraglide/messages"
 import { getLocale } from "@/paraglide/runtime"
 
@@ -116,10 +118,39 @@ export function DrawingEditCard({ drawingId, excalidrawAPI, theme }: Props) {
     setEnlarged(false)
     // Claimed first: a proposal another tab decided, or one replaced or
     // expired, never reaches the canvas.
-    if (!(await decide.mutateAsync({ id: edit.id, decision: "applying" }))) {
+    const outcome = await decide
+      .mutateAsync({ id: edit.id, decision: "applying" })
+      .catch(() => "retry" as const)
+    if (typeof outcome === "string") {
+      toast.error(
+        outcome === "stale"
+          ? m.frame_stale()
+          : outcome === "capacity"
+            ? m.frame_capacity()
+            : m.frame_save_error(),
+      )
+      return
+    }
+    if (!outcome) {
       toast.error(m.drawing_edit_not_open(), {
         description: m.drawing_edit_nothing_changed(),
       })
+      return
+    }
+    if (edit.screen) {
+      const { frameId, base, content, note } = edit.screen
+      try {
+        const rows = [{ ...content, id: frameId, revision: base + 1 }]
+        placeScreens(excalidrawAPI, rows, { fit: !note })
+        if (note) {
+          if (!attachNote(excalidrawAPI, frameId, note))
+            toast.error(m.frame_placement_error())
+          placeScreens(excalidrawAPI, rows, { fit: true, connections: false })
+        }
+      } catch {
+        toast.error(m.frame_placement_error())
+      }
+      await queryClient.invalidateQueries({ queryKey: ["html-screens"] })
       return
     }
     // Checked and applied with no await between, so no remote edit slips in.
@@ -170,6 +201,30 @@ export function DrawingEditCard({ drawingId, excalidrawAPI, theme }: Props) {
     </>
   )
   const title = m.drawing_edit_title({ client: edit.client })
+
+  if (edit.screen)
+    return (
+      <Card
+        role="dialog"
+        aria-label={m.drawing_edit_label()}
+        className="absolute inset-x-4 top-16 z-10 mx-auto flex max-h-[75dvh] max-w-xl flex-col gap-3 overflow-auto bg-popover p-4"
+      >
+        <strong>{title}</strong>
+        <p>{edit.summary}</p>
+        {edit.screen.note && <blockquote>{edit.screen.note}</blockquote>}
+        <div className="min-h-48">
+          <Preview frame={edit.screen.content} />
+        </div>
+        <details>
+          <summary>{m.frame_source()}</summary>
+          <pre className="max-h-48 overflow-auto whitespace-pre-wrap break-all">
+            {JSON.stringify(edit.screen.content, null, 2)}
+          </pre>
+        </details>
+        <p>{m.frame_source_warning()}</p>
+        <div className="flex justify-end gap-2">{actions}</div>
+      </Card>
+    )
 
   return (
     <div className="pointer-events-none absolute inset-x-4 top-16 z-10 flex justify-end">

@@ -3,6 +3,9 @@
 
 import { createServerFn } from "@tanstack/react-start"
 import { z } from "zod"
+import { db } from "@/db"
+import { applyFrameProposal } from "@/features/frames/apply"
+import { listFrameRows } from "@/features/frames/storage"
 import { listUpdates } from "@/features/list-updates/hub"
 import { EDITS_CHANGED } from "@/features/list-updates/protocol"
 import { authMiddleware } from "@/middleware/auth"
@@ -12,9 +15,10 @@ import { drawingEdits } from "./store"
 export const getDrawingEdit = createServerFn({ method: "GET" })
   .middleware([authMiddleware])
   .validator(z.string())
-  .handler(({ data: drawingId, context }) => {
+  .handler(async ({ data: drawingId, context }) => {
     const edit = drawingEdits.pending(context.session.user.id, drawingId)
     if (!edit) return null
+    if (edit.screen) await listFrameRows(db, context.session.user.id, drawingId)
     const { id, client, summary, base, files } = edit
     // A string: elements are untyped JSON, which server functions won't type.
     return {
@@ -23,6 +27,7 @@ export const getDrawingEdit = createServerFn({ method: "GET" })
       summary,
       base,
       elements: JSON.stringify(edit.elements),
+      screen: edit.screen,
       files,
     }
   })
@@ -36,7 +41,17 @@ export const decideDrawingEdit = createServerFn({ method: "POST" })
       decision: z.enum(["applying", "applied", "discarded", "stale"]),
     }),
   )
-  .handler(({ data, context }) => {
+  .handler(async ({ data, context }) => {
+    const userId = context.session.user.id
+    if (
+      drawingEdits.get(data.id, userId)?.screen &&
+      data.decision !== "discarded"
+    ) {
+      if (data.decision !== "applying") return false
+      const applied = await applyFrameProposal(db, userId, data.id)
+      listUpdates.notify(EDITS_CHANGED)
+      return applied
+    }
     const decided = drawingEdits.decide(
       data.id,
       context.session.user.id,

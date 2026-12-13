@@ -4,6 +4,7 @@
 import { randomUUID } from "node:crypto"
 import type { SceneElement } from "@/features/collab/protocol"
 import type { RoomFile } from "@/features/collab/room-files"
+import type { FrameContent } from "@/features/frames/model"
 import { processSingleton } from "@/lib/process-singleton"
 import type { Revision } from "./apply"
 
@@ -31,6 +32,13 @@ const NEXT: Partial<Record<EditStatus, Decision[]>> = {
 }
 
 export type DrawingEdit = {
+  failure?: "capacity" | "retry"
+  screen?: {
+    frameId: string
+    base: number
+    content: FrameContent
+    note?: string
+  }
   id: string
   drawingId: string
   userId: string
@@ -69,6 +77,8 @@ export function createEditStore(now: () => number = () => Date.now()) {
     edit.status = status
     // Images can be megabytes; only a pending card shows or applies them.
     edit.files = []
+    if (status !== "applying") delete edit.screen
+    delete edit.failure
     // Waiters want the outcome, not the claim.
     if (status === "applying") return
     for (const wake of waiters.get(edit.id) ?? []) wake()
@@ -128,6 +138,27 @@ export function createEditStore(now: () => number = () => Date.now()) {
 
     /** The member's edit by id, or null for anyone else's. */
     get: mine,
+
+    retryScreen(id: string, userId: string, failure: "capacity" | "retry") {
+      const edit = mine(id, userId)
+      if (!edit?.screen || edit.status !== "applying") return false
+      let found = false
+      for (const other of edits.values()) {
+        if (other === edit) found = true
+        else if (
+          found &&
+          other.userId === userId &&
+          other.drawingId === edit.drawingId
+        ) {
+          settle(edit, "replaced")
+          return false
+        }
+      }
+      edit.status = "pending"
+      edit.claimedAt = null
+      edit.failure = failure
+      return fresh(edit).status === "pending"
+    },
 
     /**
      * First claim or discard wins; the claimer then reports applied or stale.

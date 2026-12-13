@@ -14,7 +14,9 @@ import {
   text,
   timestamp,
   uniqueIndex,
+  uuid,
 } from "drizzle-orm/pg-core"
+import type { FrameContent } from "@/features/frames/model"
 
 export const users = pgTable("users", {
   id: text("id").primaryKey(),
@@ -268,6 +270,26 @@ export const drawings = pgTable(
       sql`${table.space} = 'team' OR ${table.createdBy} IS NOT NULL`,
     ),
   }),
+)
+
+export const frameRevisions = pgTable(
+  "frame_revisions",
+  {
+    drawingId: text("drawingId")
+      .notNull()
+      .references(() => drawings.id, { onDelete: "cascade" }),
+    frameId: uuid("frameId").notNull(),
+    revision: integer("revision").notNull(),
+    content: jsonb("content").$type<FrameContent>().notNull(),
+    createdBy: text("createdBy").references(() => users.id, {
+      onDelete: "set null",
+    }),
+    createdAt: timestamp("createdAt").notNull().defaultNow(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.drawingId, table.frameId, table.revision] }),
+    check("frame_revision_positive", sql`${table.revision} > 0`),
+  ],
 )
 
 // Per-member stars; a row means "starred by this member".
